@@ -1672,6 +1672,7 @@
         const App = {
             ws: null,
             isPaused: false,
+            isFetching: false,
             blocks: [],
             blockCount: 0,
             txCount: 0,
@@ -2180,23 +2181,56 @@
                 this.setStatus('connecting');
                 this.elements.statusText.textContent = 'Connecting...';
 
-                this.connectionTimeout = setTimeout(() => {
-                    if (this.elements.statusText.textContent === 'Connecting...') {
+                const ws = new WebSocket(this.currentNode);
+                let connected = false;
+                const timeout = setTimeout(() => {
+                    if (!connected) {
                         this.setStatus('error');
                         this.elements.statusText.textContent = 'Connection Timeout';
+                        this.connected = false;
                         this.startPolling();
+                        this.handleHashSearch();
+                        try { ws.close(); } catch (e) {}
                     }
                 }, 10000);
 
-                this.log('Using direct WebSocket mode');
-                this.setStatus('connected');
-                this.elements.statusText.textContent = 'Connected';
-                this.connected = true;
-                this.connectionStartTime = Date.now();
-                this.updateConnectionTime();
-                this.connectionTimeInterval = setInterval(() => this.updateConnectionTime(), 1000);
-                this.startPolling();
-                this.handleHashSearch();
+                ws.onopen = () => {
+                    connected = true;
+                    clearTimeout(timeout);
+                    this.log('Connected to node:', this.currentNode);
+                    this.setStatus('connected');
+                    this.elements.statusText.textContent = 'Connected';
+                    this.connected = true;
+                    this.connectionStartTime = Date.now();
+                    this.updateConnectionTime();
+                    this.connectionTimeInterval = setInterval(() => this.updateConnectionTime(), 1000);
+                    this.startPolling();
+                    this.handleHashSearch();
+                    try { ws.close(); } catch (e) {}
+                };
+
+                ws.onerror = () => {
+                    if (!connected) {
+                        clearTimeout(timeout);
+                        this.setStatus('error');
+                        this.elements.statusText.textContent = 'Connection Failed';
+                        this.connected = false;
+                        this.startPolling();
+                        this.handleHashSearch();
+                        try { ws.close(); } catch (e) {}
+                    }
+                };
+
+                ws.onclose = () => {
+                    if (!connected) {
+                        clearTimeout(timeout);
+                        this.setStatus('error');
+                        this.elements.statusText.textContent = 'Disconnected';
+                        this.connected = false;
+                        this.startPolling();
+                        this.handleHashSearch();
+                    }
+                };
             },
 
 
@@ -2226,6 +2260,8 @@
             },
 
             async fetchLatestBlock() {
+                if (this.isFetching) return;
+                this.isFetching = true;
                 return new Promise((resolve) => {
                     try {
                         const ws = new WebSocket(this.currentNode);
@@ -2234,11 +2270,29 @@
                             if (!resolved) {
                                 resolved = true;
                                 try { ws.close(); } catch (e) {}
+                                this.setStatus('error');
+                                this.elements.statusText.textContent = 'Disconnected';
+                                this.connected = false;
+                                if (this.connectionTimeInterval) {
+                                    clearInterval(this.connectionTimeInterval);
+                                    this.connectionTimeInterval = null;
+                                }
+                                this.isFetching = false;
                                 resolve();
                             }
                         }, 5000);
 
                         ws.onopen = () => {
+                            if (!this.connected) {
+                                this.setStatus('connected');
+                                this.elements.statusText.textContent = 'Connected';
+                                this.connected = true;
+                                this.connectionStartTime = Date.now();
+                                this.updateConnectionTime();
+                                if (!this.connectionTimeInterval) {
+                                    this.connectionTimeInterval = setInterval(() => this.updateConnectionTime(), 1000);
+                                }
+                            }
                             ws.send(JSON.stringify({
                                 jsonrpc: '2.0',
                                 method: 'call',
@@ -2259,14 +2313,19 @@
                                     }
                                     
                                     // Only fetch the current head block, skip if already processed
-                                    if (this.lastProcessedBlockNum !== headBlockNum) {
-                                        this.fetchBlock(headBlockNum).then(() => {
-                                            this.lastProcessedBlockNum = headBlockNum;
-                                        });
+                                    if (this.lastProcessedBlockNum === null) {
+                                        this.lastProcessedBlockNum = headBlockNum;
+                                        this.fetchBlock(headBlockNum);
+                                    } else if (headBlockNum > this.lastProcessedBlockNum) {
+                                        const startBlock = this.lastProcessedBlockNum + 1;
+                                        const endBlock = headBlockNum;
+                                        this.lastProcessedBlockNum = headBlockNum;
+                                        this.fetchBlocksInRange(startBlock, endBlock);
                                     }
                                     resolved = true;
                                     clearTimeout(timeout);
                                     try { ws.close(); } catch (e) {}
+                                    this.isFetching = false;
                                     resolve();
                                 }
                             } catch (e) {}
@@ -2276,6 +2335,13 @@
                             if (!resolved) {
                                 resolved = true;
                                 clearTimeout(timeout);
+                                this.setStatus('error');
+                                this.elements.statusText.textContent = 'Disconnected';
+                                this.connected = false;
+                                if (this.connectionTimeInterval) {
+                                    clearInterval(this.connectionTimeInterval);
+                                    this.connectionTimeInterval = null;
+                                }
                                 resolve();
                             }
                         };
@@ -2295,6 +2361,13 @@
                             if (!done) {
                                 done = true;
                                 try { ws.close(); } catch (e) {}
+                                this.setStatus('error');
+                                this.elements.statusText.textContent = 'Disconnected';
+                                this.connected = false;
+                                if (this.connectionTimeInterval) {
+                                    clearInterval(this.connectionTimeInterval);
+                                    this.connectionTimeInterval = null;
+                                }
                                 resolve();
                             }
                         }, 5000);
@@ -2313,7 +2386,7 @@
                             try {
                                 const response = JSON.parse(event.data);
                                 if (response.result) {
-                                    this.handleNewBlock(response.result);
+                                    this.handleNewBlock(response.result, blockNum);
                                 }
                             } catch (e) {}
                             done = true;
@@ -2326,6 +2399,13 @@
                             if (!done) {
                                 done = true;
                                 clearTimeout(timeout);
+                                this.setStatus('error');
+                                this.elements.statusText.textContent = 'Disconnected';
+                                this.connected = false;
+                                if (this.connectionTimeInterval) {
+                                    clearInterval(this.connectionTimeInterval);
+                                    this.connectionTimeInterval = null;
+                                }
                                 try { ws.close(); } catch (e) {}
                                 resolve();
                             }
@@ -2337,16 +2417,23 @@
                 });
             },
 
-            async handleNewBlock(blockData) {
+            async fetchBlocksInRange(startBlock, endBlock) {
+                for (let i = startBlock; i <= endBlock; i++) {
+                    await this.fetchBlock(i);
+                }
+            },
+
+            async handleNewBlock(blockData, blockNum) {
                 this.log('Block data received:', JSON.stringify(blockData, null, 2));
 
                 const data = Array.isArray(blockData) ? blockData[0] : blockData;
 
-                let blockNum = data.head_block_number || data.block_num || data.block_number || data.height || this.currentHeadBlockNum;
+                if (!blockNum) {
+                    blockNum = data.head_block_number || data.block_num || data.block_number || data.height || this.currentHeadBlockNum;
+                }
 
                 // Check for duplicate
                 if (blockNum && this.blocks.some(b => b.height === blockNum)) {
-                    this.log('Duplicate block skipped:', blockNum);
                     return;
                 }
 
